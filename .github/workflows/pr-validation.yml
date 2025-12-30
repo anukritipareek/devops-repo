@@ -1,0 +1,213 @@
+name: Salesforce PR Validation (Cross-Repo)
+
+on:
+  # Primary cross-repo mechanism: Application repo calls this workflow.
+  workflow_call:
+    inputs:
+      app_repository:
+        description: "Application repo in OWNER/REPO form (source lives here)"
+        required: true
+        type: string
+      head_sha:
+        description: "PR head SHA from the Application repo"
+        required: true
+        type: string
+      base_branch:
+        description: "PR base branch name (sit | preuat | uat | master)"
+        required: true
+        type: string
+      source_dir:
+        description: "Salesforce source directory in the Application repo"
+        required: false
+        type: string
+        default: "force-app"
+      mapping_file:
+        description: "Optional explicit mapping file path in the Application repo (default auto-detect apex-test-mapping.yml/json)"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      APP_REPO_TOKEN:
+        description: "Token with read access to the Application repo (cross-repo checkout)"
+        required: true
+      SFDX_AUTH_URL_KHISIT:
+        required: true
+      SFDX_AUTH_URL_KHIPREUAT:
+        required: true
+      SFDX_AUTH_URL_KHIUAT:
+        required: true
+      SFDX_AUTH_URL_KHIPROD:
+        required: true
+
+  # Optional mechanism: Application repo can send a repository_dispatch to this repo.
+  repository_dispatch:
+    types: [sf-pr-validate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sf-pr-validate-${{ inputs.app_repository || github.event.client_payload.app_repository }}-${{ inputs.head_sha || github.event.client_payload.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate delta against target org (check-only)
+    runs-on: ubuntu-latest
+
+    env:
+      SF_DISABLE_TELEMETRY: "1"
+      SF_LOG_LEVEL: info
+
+    steps:
+      - name: Checkout DevOps repo (this repo)
+        uses: actions/checkout@v4
+
+      - name: Resolve inputs (workflow_call vs repository_dispatch)
+        id: ctx
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${{ github.event_name }}" == "repository_dispatch" ]]; then
+            echo "app_repository=${{ github.event.client_payload.app_repository }}" >> "$GITHUB_OUTPUT"
+            echo "head_sha=${{ github.event.client_payload.head_sha }}" >> "$GITHUB_OUTPUT"
+            echo "base_branch=${{ github.event.client_payload.base_branch }}" >> "$GITHUB_OUTPUT"
+            echo "source_dir=${{ github.event.client_payload.source_dir || 'force-app' }}" >> "$GITHUB_OUTPUT"
+            echo "mapping_file=${{ github.event.client_payload.mapping_file || '' }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "app_repository=${{ inputs.app_repository }}" >> "$GITHUB_OUTPUT"
+            echo "head_sha=${{ inputs.head_sha }}" >> "$GITHUB_OUTPUT"
+            echo "base_branch=${{ inputs.base_branch }}" >> "$GITHUB_OUTPUT"
+            echo "source_dir=${{ inputs.source_dir }}" >> "$GITHUB_OUTPUT"
+            echo "mapping_file=${{ inputs.mapping_file }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Application repo (PR head)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.ctx.outputs.app_repository }}
+          ref: ${{ steps.ctx.outputs.head_sha }}
+          token: ${{ secrets.APP_REPO_TOKEN }}
+          path: app
+          fetch-depth: 0
+
+      - name: Setup Node (for sfdx-git-delta installation)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Salesforce CLI (sf) and sfdx-git-delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global @salesforce/cli@latest sfdx-git-delta@latest
+          sf --version
+          sfdx-git-delta --version || true
+
+      - name: Select target org secret from base branch
+        id: org
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "${{ steps.ctx.outputs.base_branch }}" in
+            sit)
+              echo "TARGET_ORG=KHISIT" >> "$GITHUB_ENV"
+              echo "SFDX_AUTH_URL=${{ secrets.SFDX_AUTH_URL_KHISIT }}" >> "$GITHUB_ENV"
+              ;;
+            preuat)
+              echo "TARGET_ORG=KHIPREUAT" >> "$GITHUB_ENV"
+              echo "SFDX_AUTH_URL=${{ secrets.SFDX_AUTH_URL_KHIPREUAT }}" >> "$GITHUB_ENV"
+              ;;
+            uat)
+              echo "TARGET_ORG=KHIUAT" >> "$GITHUB_ENV"
+              echo "SFDX_AUTH_URL=${{ secrets.SFDX_AUTH_URL_KHIUAT }}" >> "$GITHUB_ENV"
+              ;;
+            master)
+              echo "TARGET_ORG=KHIPROD" >> "$GITHUB_ENV"
+              echo "SFDX_AUTH_URL=${{ secrets.SFDX_AUTH_URL_KHIPROD }}" >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "Unsupported base_branch '${{ steps.ctx.outputs.base_branch }}'. Must be sit|preuat|uat|master." >&2
+              exit 1
+              ;;
+          esac
+
+          echo "Target org resolved: ${TARGET_ORG:-<unset>}"
+
+      - name: Generate delta + resolve tests (Apex mapping)
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd app
+
+          # Ensure we can diff against the base branch tip (origin/base_branch).
+          git fetch origin "${{ steps.ctx.outputs.base_branch }}:refs/remotes/origin/${{ steps.ctx.outputs.base_branch }}"
+
+          DEVOPS_DIR="${GITHUB_WORKSPACE}"
+          APP_DIR="${GITHUB_WORKSPACE}/app"
+
+          bash "${DEVOPS_DIR}/scripts/sf-delta-and-tests.sh" \
+            --app-repo-dir "${APP_DIR}" \
+            --from "origin/${{ steps.ctx.outputs.base_branch }}" \
+            --to "HEAD" \
+            --source-dir "${{ steps.ctx.outputs.source_dir }}" \
+            ${{
+              steps.ctx.outputs.mapping_file != '' &&
+              format('--mapping-file {0}', steps.ctx.outputs.mapping_file) ||
+              ''
+            }}
+
+      - name: Authenticate to org (SFDX_AUTH_URL)
+        if: steps.plan.outputs.has_delta == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmpfile="$(mktemp)"
+          printf "%s" "$SFDX_AUTH_URL" > "$tmpfile"
+          sf org login sfdx-url --sfdx-url-file "$tmpfile" --alias target --set-default
+          rm -f "$tmpfile"
+          sf org display --target-org target
+
+      - name: Validate (check-only deploy)
+        if: steps.plan.outputs.has_delta == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd app
+
+          MANIFEST="${{ steps.plan.outputs.manifest_path }}"
+          PRE_DESTRUCTIVE="${{ steps.plan.outputs.pre_destructive_path }}"
+          POST_DESTRUCTIVE="${{ steps.plan.outputs.post_destructive_path }}"
+          TEST_LEVEL="${{ steps.plan.outputs.test_level }}"
+          TESTS="${{ steps.plan.outputs.tests }}"
+
+          echo "Using manifest: $MANIFEST"
+          echo "Test level: $TEST_LEVEL"
+          echo "Tests: ${TESTS:-<none>}"
+
+          args=(project deploy start --manifest "$MANIFEST" --dry-run --test-level "$TEST_LEVEL" --ignore-warnings --wait 60)
+
+          if [[ -n "$PRE_DESTRUCTIVE" ]]; then
+            args+=(--pre-destructive-changes "$PRE_DESTRUCTIVE")
+          fi
+          if [[ -n "$POST_DESTRUCTIVE" ]]; then
+            args+=(--post-destructive-changes "$POST_DESTRUCTIVE")
+          fi
+          if [[ "$TEST_LEVEL" == "RunSpecifiedTests" ]]; then
+            args+=(--tests "$TESTS")
+          fi
+
+          sf "${args[@]}"
+
+      - name: No-op (empty delta)
+        if: steps.plan.outputs.has_delta != 'true'
+        shell: bash
+        run: |
+          echo "No deployable metadata found in delta. Skipping validation successfully."
+
+
